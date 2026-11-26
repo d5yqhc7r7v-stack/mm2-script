@@ -1,0 +1,816 @@
+local Players,RunService,UIS,TweenService = game:GetService("Players"),game:GetService("RunService"),game:GetService("UserInputService"),game:GetService("TweenService")
+local LP = Players.LocalPlayer
+local Running,Connections,RSConns = true,{},{}
+local function track(c) Connections[#Connections+1]=c; return c end
+local GUI = Instance.new("ScreenGui")
+do
+    local gp
+    pcall(function() gp=gethui() end)
+    if not gp then pcall(function() gp=game:GetService("CoreGui") end) end
+    GUI.Parent = gp or LP:WaitForChild("PlayerGui")
+end
+GUI.Name="RageHub_"..math.random(1000,9999); GUI.ResetOnSpawn=false; GUI.IgnoreGuiInset=true; GUI.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
+pcall(function() if syn and syn.protect_gui then syn.protect_gui(GUI) elseif protectgui then protectgui(GUI) end end)
+
+local Cfg = {
+    Combat={
+        AimbotEnabled=true,
+        AimbotKey=Enum.UserInputType.MouseButton2,
+        AimbotAimPart="HumanoidRootPart",
+        AimbotSmoothing=0,
+        AimbotFOV=150,
+        FOVCircle=true,
+        AutoShoot=false,
+        AutoShootCooldown=0.18,
+        SilentAim=false,
+        TargetLock=false,
+        KillAura=true,
+        KillAuraRange=9,
+        PredictionEnabled=true,
+        MovementOffset=2,
+        JumpOffset=1,
+        TrapAssist=false,
+        TrapAssistRange=3,
+        TrapFreezeDuration=3,
+    },
+    ESP={Enabled=true,Boxes=false,Names=false,Distance=false,Tracers=true,ShowInnocents=true,Charms=true,DroppedGuns=true,TrapESP=true},
+    Visual={ColorName="Blood Red"},
+    Player={WalkSpeed=18,JumpPower=50,Noclip=false,SpeedHack=true,FlyEnabled=false},
+    Misc={ShowFPS=true,AntiAFK=true,GunDropAlert=true},
+    Farm={
+        Enabled     = false,
+        DipDepth    = 1,
+        BagSize     = 50,
+        CoinRange   = 800,
+        Step        = 10,
+        Noclip      = true,
+        VertStep    = 2,
+        VertDelayMs = 90,
+    },
+}
+
+local colorMap={["Blood Red"]=Color3.fromRGB(220,20,60),["White"]=Color3.fromRGB(255,255,255),["Purple"]=Color3.fromRGB(130,60,255),["Green"]=Color3.fromRGB(50,255,50),["Blue"]=Color3.fromRGB(50,150,255),["Yellow"]=Color3.fromRGB(255,255,50)}
+local colorOrder={"Blood Red","White","Purple","Green","Blue","Yellow"}
+
+local function tw(o,t,p) pcall(function() TweenService:Create(o,TweenInfo.new(t,Enum.EasingStyle.Quart,Enum.EasingDirection.Out),p):Play() end) end
+local function Notify(m) pcall(function() game.StarterGui:SetCore("SendNotification",{Title="Rage Hub",Text=m,Duration=3}) end) end
+local function ni(cls,par,props) local o=Instance.new(cls); if par then o.Parent=par end; if props then for k,v in pairs(props) do o[k]=v end end; return o end
+local function corner(p,r) return ni("UICorner",p,{CornerRadius=UDim.new(0,r or 8)}) end
+local function stroke(p,c,t) return ni("UIStroke",p,{Color=c,Transparency=t or 0}) end
+
+local cachedPing = 0.05
+task.spawn(function()
+    while Running do
+        local ok,v = pcall(function() return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue() end)
+        cachedPing = ok and (v/1000/2) or 0.05
+        task.wait(0.5)
+    end
+end)
+
+local Roles = {}
+local function UpdateRoles()
+    for _,p in pairs(Players:GetPlayers()) do
+        if p==LP then continue end
+        local r,c,bp = "Innocent",p.Character,p:FindFirstChild("Backpack")
+        if c then
+            if c:FindFirstChild("Knife") or c:FindFirstChild("Combat") then r="Murderer"
+            elseif c:FindFirstChild("Gun") or c:FindFirstChild("Revolver") then r="Sheriff" end
+        end
+        if r=="Innocent" and bp then
+            if bp:FindFirstChild("Knife") or bp:FindFirstChild("Combat") then r="Murderer"
+            elseif bp:FindFirstChild("Gun") or bp:FindFirstChild("Revolver") then r="Sheriff" end
+        end
+        Roles[p] = r
+    end
+end
+task.spawn(function() while Running do UpdateRoles(); task.wait(0.35) end end)
+track(Players.PlayerRemoving:Connect(function(p) Roles[p]=nil end))
+local function RoleColor(r) return r=="Murderer" and Color3.fromRGB(255,50,50) or r=="Sheriff" and Color3.fromRGB(50,100,255) or Color3.fromRGB(50,255,50) end
+
+local lockedTarget = nil
+local lastAutoShot = 0
+
+local function GetTarget()
+    if Cfg.Combat.TargetLock and lockedTarget then
+        local c = lockedTarget.Character
+        local ap = c and c:FindFirstChild(Cfg.Combat.AimbotAimPart)
+        local hm = c and c:FindFirstChild("Humanoid")
+        if ap and hm and hm.Health > 0 and Roles[lockedTarget] == "Murderer" then
+            local rp = c:FindFirstChild("HumanoidRootPart")
+            return ap, rp or ap
+        else lockedTarget = nil end
+    end
+    local cam = workspace.CurrentCamera
+    local ml  = UIS:GetMouseLocation()
+    local best, bestAim, bestRoot = math.huge, nil, nil
+    for p,r in pairs(Roles) do
+        if r ~= "Murderer" then continue end
+        local c = p.Character; if not c then continue end
+        local ap = c:FindFirstChild(Cfg.Combat.AimbotAimPart)
+        local rp = c:FindFirstChild("HumanoidRootPart")
+        local hm = c:FindFirstChild("Humanoid")
+        if not ap or not rp or not hm or hm.Health <= 0 then continue end
+        local sp, on = cam:WorldToViewportPoint(ap.Position)
+        if not on then continue end
+        local dx,dy = sp.X-ml.X, sp.Y-ml.Y
+        local d = math.sqrt(dx*dx+dy*dy)
+        local fov = Cfg.Combat.AimbotFOV
+        if fov ~= 0 and d > fov then continue end
+        if d < best then best=d; bestAim=ap; bestRoot=rp; lockedTarget=p end
+    end
+    return bestAim, bestRoot
+end
+
+local function isSheriff()
+    local c = LP.Character; if not c then return false end
+    local function g(n) n=n:lower(); return n:find("gun") or n:find("sheriff") or n:find("revolver") end
+    for _,v in ipairs(c:GetChildren()) do if v:IsA("Tool") and g(v.Name) then return true end end
+    for _,v in ipairs(LP.Backpack:GetChildren()) do if v:IsA("Tool") and g(v.Name) then return true end end
+    return false
+end
+
+local function Predict(aim, root)
+    if not Cfg.Combat.PredictionEnabled then return aim.Position end
+    local ping = cachedPing
+    local vel  = root.AssemblyLinearVelocity
+    local air  = math.abs(vel.Y) > 6
+    local pred = root.Position + Vector3.new(vel.X, air and vel.Y or 0, vel.Z) * ping + (aim.Position - root.Position)
+    local hv   = Vector3.new(vel.X,0,vel.Z)
+    if Cfg.Combat.MovementOffset ~= 0 and hv.Magnitude > 1 then pred = pred + (hv/hv.Magnitude) * Cfg.Combat.MovementOffset end
+    if Cfg.Combat.JumpOffset ~= 0 and air then pred = pred + Vector3.new(0, (vel.Y>0 and 1 or -1) * Cfg.Combat.JumpOffset, 0) end
+    return pred
+end
+
+-- ESP
+local ESP_Objects = {}
+local function mkESP(p) if p==LP or ESP_Objects[p] then return end; local e={Box=Drawing.new("Square"),BoxO=Drawing.new("Square"),Name=Drawing.new("Text"),Dist=Drawing.new("Text"),Tracer=Drawing.new("Line")}; e.Box.Filled=false; e.Box.Thickness=1; e.BoxO.Filled=false; e.BoxO.Thickness=3; e.BoxO.Color=Color3.new(0,0,0); e.Name.Center=true; e.Name.Outline=true; e.Name.Size=14; e.Name.Font=2; e.Dist.Center=true; e.Dist.Outline=true; e.Dist.Size=12; e.Dist.Color=Color3.fromRGB(160,140,140); e.Dist.Font=2; e.Tracer.Thickness=1; ESP_Objects[p]=e end
+local function rmESP(p) if ESP_Objects[p] then for _,v in pairs(ESP_Objects[p]) do pcall(function() v.Visible=false; v:Remove() end) end; ESP_Objects[p]=nil end end
+local function hideESP(e) e.Box.Visible=false; e.BoxO.Visible=false; e.Name.Visible=false; e.Dist.Visible=false; e.Tracer.Visible=false end
+track(Players.PlayerAdded:Connect(mkESP)); track(Players.PlayerRemoving:Connect(rmESP))
+for _,p in pairs(Players:GetPlayers()) do mkESP(p) end
+
+local GunESP,GUNCLR={},Color3.fromRGB(160,60,255)
+local function getHandle(o) if o:IsA("BasePart") then return o end; local h=o:FindFirstChild("Handle"); if h and h:IsA("BasePart") then return h end; for _,v in ipairs(o:GetChildren()) do if v:IsA("BasePart") then return v end end end
+local function regGun(h) if GunESP[h] then return end; local e={Label=Drawing.new("Text"),Tracer=Drawing.new("Line")}; e.Label.Center=true; e.Label.Outline=true; e.Label.Size=13; e.Label.Font=2; e.Label.Color=GUNCLR; e.Label.Visible=false; e.Tracer.Thickness=1.5; e.Tracer.Color=GUNCLR; e.Tracer.Visible=false; GunESP[h]=e end
+local function unregGun(h) local e=GunESP[h]; if not e then return end; e.Label.Visible=false; pcall(function() e.Label:Remove() end); e.Tracer.Visible=false; pcall(function() e.Tracer:Remove() end); GunESP[h]=nil end
+for _,c in ipairs(workspace:GetChildren()) do local g=c:FindFirstChild("GunDrop"); if g then local h=getHandle(g); if h then regGun(h) end end end
+track(workspace.DescendantAdded:Connect(function(o) if o.Name=="GunDrop" then local h=getHandle(o); if h then regGun(h) end end end))
+track(workspace.DescendantRemoving:Connect(function(o) if o.Name=="GunDrop" then local h=getHandle(o); if h then unregGun(h) end end; if GunESP[o] then unregGun(o) end end))
+
+local Traps,TrapDraw={},{}; local TRAPCLR=Color3.fromRGB(255,210,0)
+local function isTrap(o) return (o:IsA("BasePart") or o:IsA("MeshPart")) and o.Name:lower():find("trap") end
+local function regTrap(p) if TrapDraw[p] then return end; local e={Label=Drawing.new("Text"),Tracer=Drawing.new("Line")}; e.Label.Center=true; e.Label.Outline=true; e.Label.Size=13; e.Label.Font=2; e.Label.Color=TRAPCLR; e.Label.Visible=false; e.Tracer.Thickness=1.5; e.Tracer.Color=TRAPCLR; e.Tracer.Visible=false; TrapDraw[p]=e end
+local function unregTrap(p) local e=TrapDraw[p]; if not e then return end; e.Label.Visible=false; pcall(function() e.Label:Remove() end); e.Tracer.Visible=false; pcall(function() e.Tracer:Remove() end); TrapDraw[p]=nil end
+for _,o in ipairs(workspace:GetDescendants()) do if isTrap(o) then Traps[o]=true; regTrap(o) end end
+track(workspace.DescendantAdded:Connect(function(o) if isTrap(o) then Traps[o]=true; regTrap(o) end end))
+track(workspace.DescendantRemoving:Connect(function(o) if isTrap(o) then Traps[o]=nil; unregTrap(o) end; if TrapDraw[o] then unregTrap(o) end; if Traps[o] then Traps[o]=nil end end))
+
+local TrapConns,isFrozen={},false
+local function hookTrap(part)
+    if TrapConns[part] then return end
+    TrapConns[part]=part.Touched:Connect(function(hit)
+        if isFrozen then return end
+        local c=LP.Character; if not c then return end
+        if not c:IsAncestorOf(hit) and hit~=c:FindFirstChild("HumanoidRootPart") then return end
+        local hum,root=c:FindFirstChild("Humanoid"),c:FindFirstChild("HumanoidRootPart")
+        if not hum or not root then return end
+        isFrozen=true; hum.WalkSpeed=0; hum.JumpPower=0; root.Anchored=true
+        task.delay(Cfg.Combat.TrapFreezeDuration,function()
+            local c2=LP.Character; local h2=c2 and c2:FindFirstChild("Humanoid"); local r2=c2 and c2:FindFirstChild("HumanoidRootPart")
+            if h2 then h2.WalkSpeed=Cfg.Player.WalkSpeed; h2.JumpPower=Cfg.Player.JumpPower end
+            if r2 then r2.Anchored=false end; isFrozen=false
+        end)
+    end)
+end
+for p in pairs(Traps) do hookTrap(p) end
+track(workspace.DescendantAdded:Connect(function(o) if isTrap(o) then task.defer(function() hookTrap(o) end) end end))
+track(workspace.DescendantRemoving:Connect(function(o) if TrapConns[o] then TrapConns[o]:Disconnect(); TrapConns[o]=nil end end))
+track(LP.CharacterAdded:Connect(function(c) local h=c:WaitForChild("Humanoid"); local r=c:WaitForChild("HumanoidRootPart"); h.WalkSpeed=Cfg.Player.WalkSpeed; h.JumpPower=Cfg.Player.JumpPower; r.Anchored=false; isFrozen=false end))
+
+-- GUN DROP ALERTS
+local AlertPanel=ni("Frame",GUI,{Name="AP",Size=UDim2.fromOffset(260,0),Position=UDim2.new(1,-276,1,-16),BackgroundTransparency=1,BorderSizePixel=0,ZIndex=9995,AnchorPoint=Vector2.new(0,1)})
+local aLayout=ni("UIListLayout",AlertPanel,{VerticalAlignment=Enum.VerticalAlignment.Bottom,HorizontalAlignment=Enum.HorizontalAlignment.Center,Padding=UDim.new(0,6),SortOrder=Enum.SortOrder.LayoutOrder,FillDirection=Enum.FillDirection.Vertical})
+aLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function() AlertPanel.Size=UDim2.fromOffset(260,aLayout.AbsoluteContentSize.Y) end)
+local aCtr=0
+local function spawnAlert(title,sub,pickup)
+    aCtr=aCtr+1; local ac=pickup and Color3.fromRGB(80,200,120) or Color3.fromRGB(150,60,255)
+    local card=ni("Frame",AlertPanel,{Size=UDim2.fromOffset(260,64),BackgroundColor3=Color3.fromRGB(10,5,18),BorderSizePixel=0,LayoutOrder=aCtr,Position=UDim2.fromOffset(280,0),ZIndex=9996}); corner(card,12)
+    local sk=stroke(card,ac,0.25); sk.Thickness=1.5
+    ni("Frame",card,{Size=UDim2.fromOffset(4,44),Position=UDim2.fromOffset(10,10),BackgroundColor3=ac,BorderSizePixel=0,ZIndex=9997}); corner(card:FindFirstChildOfClass("Frame"),99)
+    ni("TextLabel",card,{Size=UDim2.new(1,-42,0,22),Position=UDim2.fromOffset(22,8),BackgroundTransparency=1,Text=title,Font=Enum.Font.GothamBold,TextSize=13,TextColor3=Color3.fromRGB(235,220,255),TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,ZIndex=9998})
+    ni("TextLabel",card,{Size=UDim2.new(1,-42,0,16),Position=UDim2.fromOffset(22,30),BackgroundTransparency=1,Text=sub,Font=Enum.Font.GothamMedium,TextSize=10,TextColor3=Color3.fromRGB(170,140,210),TextXAlignment=Enum.TextXAlignment.Left,ZIndex=9998})
+    local tt=ni("Frame",card,{Size=UDim2.new(1,-20,0,3),Position=UDim2.new(0,10,1,-7),BackgroundColor3=Color3.fromRGB(40,20,60),BorderSizePixel=0,ZIndex=9997}); corner(tt,99)
+    local tf=ni("Frame",tt,{Size=UDim2.fromScale(1,1),BackgroundColor3=ac,BorderSizePixel=0,ZIndex=9998}); corner(tf,99)
+    local cb=ni("TextButton",card,{Size=UDim2.fromOffset(18,18),Position=UDim2.new(1,-24,0,6),BackgroundTransparency=1,Text="✕",Font=Enum.Font.GothamBold,TextSize=10,TextColor3=Color3.fromRGB(130,100,170),ZIndex=9999})
+    tw(card,0.35,{Position=UDim2.fromOffset(0,0)}); TweenService:Create(tf,TweenInfo.new(4,Enum.EasingStyle.Linear),{Size=UDim2.fromScale(0,1)}):Play()
+    local function dismiss() tw(card,0.28,{Position=UDim2.fromOffset(280,0)}); tw(card,0.25,{BackgroundTransparency=1}); task.delay(0.35,function() pcall(function() card:Destroy() end) end) end
+    cb.MouseButton1Click:Connect(dismiss); task.delay(4,dismiss)
+end
+
+task.spawn(function()
+    local gnames={"gun","sheriff","revolver","sheriffgun","sheriffrevolver"}; local alerted,cooldown={},false
+    local function isGun(o) if not o:IsA("Tool") then return false end; local l=o.Name:lower(); for _,n in ipairs(gnames) do if l:find(n) then return true end end end
+    local function isDropped(t) local par=t.Parent; if par==workspace then return true end; for _,p in pairs(Players:GetPlayers()) do if par==p.Backpack or par==p.Character then return false end end; return par~=nil and par~=LP.PlayerGui end
+    local function fire(tool,ev)
+        if not Cfg.Misc.GunDropAlert then return end; if alerted[tool] and ev=="dropped" then return end; if cooldown then return end
+        cooldown=true; task.delay(1.5,function() cooldown=false end)
+        local h=tool:FindFirstChild("Handle") or tool:FindFirstChildWhichIsA("BasePart"); local d=""
+        if h and LP.Character and LP.Character:FindFirstChild("HumanoidRootPart") then d=math.floor((h.Position-LP.Character.HumanoidRootPart.Position).Magnitude).."m away" end
+        if ev=="dropped" then alerted[tool]=true; spawnAlert("GUN DROPPED — "..tool.Name,d~="" and d or "unknown",false)
+        else alerted[tool]=nil; spawnAlert("GUN PICKED UP — "..tool.Name,"no longer on floor",true) end
+    end
+    track(workspace.DescendantAdded:Connect(function(o) if not isGun(o) then return end; task.defer(function() if isDropped(o) then fire(o,"dropped") end end) end))
+    track(workspace.DescendantRemoving:Connect(function(o) if isGun(o) and alerted[o] then fire(o,"picked_up") end end))
+    local wc={}
+    local function watch(tool) if wc[tool] then return end; wc[tool]=tool:GetPropertyChangedSignal("Parent"):Connect(function() task.defer(function() if not tool or not tool.Parent then wc[tool]=nil; return end; if isDropped(tool) then fire(tool,"dropped") elseif alerted[tool] then fire(tool,"picked_up"); alerted[tool]=nil end end) end) end
+    for _,o in pairs(workspace:GetDescendants()) do if isGun(o) then watch(o) end end
+    track(workspace.DescendantAdded:Connect(function(o) if isGun(o) then watch(o) end end))
+end)
+
+-- FPS COUNTER
+local fpsGui,fpsLbl
+task.spawn(function()
+    fpsGui=ni("ScreenGui",nil,{Name="RageFPS",ResetOnSpawn=false})
+    fpsLbl=ni("TextLabel",fpsGui,{BackgroundTransparency=1,Position=UDim2.new(1,-100,0,40),Size=UDim2.fromOffset(80,30),Font=Enum.Font.GothamBold,TextSize=16,TextColor3=Color3.new(0,1,0),TextStrokeTransparency=0.5,Visible=false})
+    pcall(function() if syn and syn.protect_gui then syn.protect_gui(fpsGui) end; fpsGui.Parent=game:GetService("CoreGui") end)
+    if not fpsGui.Parent then pcall(function() fpsGui.Parent=gethui() end) end
+    if not fpsGui.Parent then fpsGui.Parent=LP.PlayerGui end
+    local sec,fr=os.clock(),0
+    RSConns[#RSConns+1]=RunService.RenderStepped:Connect(function()
+        fpsLbl.Visible=Cfg.Misc.ShowFPS; if not Cfg.Misc.ShowFPS then return end
+        fr=fr+1; if os.clock()-sec>=1 then fpsLbl.Text=fr.." FPS"; fr=0; sec=os.clock() end
+    end)
+end)
+
+task.spawn(function() while Running do task.wait(60); if Cfg.Misc.AntiAFK then pcall(function() local v=game:GetService("VirtualUser"); v:Button2Down(Vector2.new(0,0),workspace.CurrentCamera.CFrame); task.wait(0.1); v:Button2Up(Vector2.new(0,0),workspace.CurrentCamera.CFrame) end) end end end)
+
+-- ═══════════════════════════════════════════════════════════════════════════════
+-- COIN FARM
+-- ═══════════════════════════════════════════════════════════════════════════════
+
+local farmAlive    = false
+local farmInRound  = false
+local farmResetting= false
+local farmCoins    = 0
+local farmNoclipConn = nil
+
+local VIM = game:GetService("VirtualInputManager")
+
+local function farmFindContainer() for _,child in ipairs(workspace:GetChildren()) do local c=child:FindFirstChild("CoinContainer"); if c then return c end end end
+local function farmGetRoot() local char=LP.Character; if not char then return nil end; return char:FindFirstChild("HumanoidRootPart") end
+local function farmGetHum() local char=LP.Character; if not char then return nil end; return char:FindFirstChild("Humanoid") end
+local function farmIsSpawned(coin) if not coin or not coin.Parent then return false end; if not coin:IsDescendantOf(workspace) then return false end; if not coin:FindFirstChild("TouchInterest") then return false end; if not farmFindContainer() then return false end; return true end
+
+local function farmStartNoclip()
+    if farmNoclipConn then return end
+    farmNoclipConn = RunService.Stepped:Connect(function()
+        if not Cfg.Farm.Enabled or not Cfg.Farm.Noclip or not farmAlive then return end
+        local char = LP.Character; if not char then return end
+        for _,part in ipairs(char:GetDescendants()) do if part:IsA("BasePart") then part.CanCollide=false end end
+    end)
+end
+
+local function farmStopNoclip()
+    if farmNoclipConn then farmNoclipConn:Disconnect(); farmNoclipConn=nil end
+    local char=LP.Character; if char then for _,part in ipairs(char:GetDescendants()) do pcall(function() part.CanCollide=true end) end end
+end
+
+local function farmFlush()
+    farmAlive=false; farmResetting=false; farmCoins=0
+    farmStopNoclip()
+    local root=farmGetRoot()
+    if root then root.Anchored=false; for _,v in ipairs(root:GetChildren()) do if v:IsA("BodyMover") then v:Destroy() end end end
+end
+
+local function farmPressKey(key) VIM:SendKeyEvent(true,key,false,game); task.wait(0.08); VIM:SendKeyEvent(false,key,false,game); task.wait(0.08) end
+local function farmSellSequence() farmPressKey("Escape"); task.wait(0.15); farmPressKey("R"); task.wait(0.15); farmPressKey("Return"); task.wait(0.3) end
+
+local function farmFlingToVoid()
+    local root=farmGetRoot(); if not root then return end
+    root.Anchored=false; for _,v in ipairs(root:GetChildren()) do if v:IsA("BodyMover") then v:Destroy() end end
+    local bv=Instance.new("BodyVelocity"); bv.MaxForce=Vector3.new(0,math.huge,0); bv.Velocity=Vector3.new(0,-500,0); bv.Parent=root
+    task.wait(0.5); bv:Destroy()
+end
+
+local function farmMoveVertical(targetY)
+    local root=farmGetRoot(); if not root then return end
+    if not farmAlive or not farmInRound or not Cfg.Farm.Enabled then return end
+    root.Anchored=false
+    for _,v in ipairs(root:GetChildren()) do if v:IsA("BodyMover") then v:Destroy() end end
+    local bg=Instance.new("BodyGyro"); bg.MaxTorque=Vector3.new(math.huge,math.huge,math.huge); bg.P=100000; bg.CFrame=root.CFrame; bg.Parent=root
+    local bp=Instance.new("BodyPosition"); bp.MaxForce=Vector3.new(math.huge,math.huge,math.huge); bp.P=100000; bp.D=1000; bp.Position=root.Position; bp.Parent=root
+    local curY=root.Position.Y; local snapX=root.Position.X; local snapZ=root.Position.Z
+    local direction=(targetY>=curY) and 1 or -1; local remaining=math.abs(targetY-curY)
+    local stepDelay=Cfg.Farm.VertDelayMs/1000
+    while remaining>0.2 do
+        if not Cfg.Farm.Enabled or not farmAlive or not farmInRound then bp:Destroy(); bg:Destroy(); return end
+        local step=math.min(Cfg.Farm.VertStep,remaining); curY=curY+direction*step; remaining=remaining-step
+        bp.Position=Vector3.new(snapX,curY,snapZ); task.wait(stepDelay)
+    end
+    bp.Position=Vector3.new(snapX,targetY,snapZ); task.wait(stepDelay); bp:Destroy(); bg:Destroy()
+end
+
+local function farmMoveHorizontal(tx,lockedY,tz)
+    local root=farmGetRoot(); if not root then return end
+    if not farmAlive or not farmInRound or not Cfg.Farm.Enabled then return end
+    root.Anchored=false
+    for _,v in ipairs(root:GetChildren()) do if v:IsA("BodyMover") then v:Destroy() end end
+    local bg=Instance.new("BodyGyro"); bg.MaxTorque=Vector3.new(math.huge,math.huge,math.huge); bg.P=100000; bg.CFrame=root.CFrame; bg.Parent=root
+    local bp=Instance.new("BodyPosition"); bp.MaxForce=Vector3.new(math.huge,math.huge,math.huge); bp.P=100000; bp.D=1000; bp.Position=root.Position; bp.Parent=root
+    local timeout=0
+    while true do
+        if not Cfg.Farm.Enabled or not farmAlive or not farmInRound then bp:Destroy(); bg:Destroy(); return end
+        local curr2D=Vector3.new(root.Position.X,lockedY,root.Position.Z); local target2D=Vector3.new(tx,lockedY,tz)
+        local dir=target2D-curr2D; local dist=dir.Magnitude
+        if dist<0.8 then break end
+        bp.Position=curr2D+dir.Unit*math.min(Cfg.Farm.Step,dist); timeout=timeout+0.25
+        if timeout>10 then break end; task.wait(0.25)
+    end
+    bp:Destroy(); bg:Destroy()
+end
+
+local function farmMoveTo(targetPos)
+    local root=farmGetRoot(); if not root then return end
+    if not farmAlive or not farmInRound then return end
+    root.Anchored=false; task.wait(0.1)
+    local bg=Instance.new("BodyGyro"); bg.MaxTorque=Vector3.new(math.huge,math.huge,math.huge); bg.P=100000; bg.CFrame=root.CFrame; bg.Parent=root
+    local bp=Instance.new("BodyPosition"); bp.MaxForce=Vector3.new(math.huge,math.huge,math.huge); bp.P=100000; bp.D=1000; bp.Position=root.Position; bp.Parent=root
+    local timeout=0
+    while true do
+        if not Cfg.Farm.Enabled or not farmAlive or not farmInRound then bp:Destroy(); bg:Destroy(); return end
+        local dir=targetPos-root.Position; local dist=dir.Magnitude
+        if dist<0.8 then break end
+        bp.Position=root.Position+dir.Unit*math.min(Cfg.Farm.Step,dist); timeout+=0.25
+        if timeout>10 then break end; task.wait(0.25)
+    end
+    bp:Destroy(); bg:Destroy()
+end
+
+local function farmGetClosest()
+    local root=farmGetRoot(); if not root then return nil end
+    local container=farmFindContainer(); if not container then return nil end
+    local rootPos=root.Position; local closest,closestDist=nil,math.huge
+    for _,obj in ipairs(container:GetChildren()) do
+        if obj.Name=="Coin_Server" and farmIsSpawned(obj) then
+            local dist=(rootPos-obj.Position).Magnitude
+            if dist<=Cfg.Farm.CoinRange and dist<closestDist then closestDist=dist; closest=obj end
+        end
+    end
+    return closest
+end
+
+local function farmFireTouch(root,coin) for _=1,2 do root.CFrame=CFrame.new(coin.Position); task.wait(0.02) end end
+
+local function farmCollect(coin)
+    if not farmIsSpawned(coin) or not farmAlive or not farmInRound then return end
+    local root=farmGetRoot(); if not root then return end
+    local function attempt()
+        if not farmIsSpawned(coin) or not farmAlive or not farmInRound then return end
+        local cx=coin.CFrame.X; local cy=coin.CFrame.Y; local cz=coin.CFrame.Z
+        local ry=root.Position.Y; local underY=ry-Cfg.Farm.DipDepth
+        farmMoveVertical(underY);           if not farmIsSpawned(coin) or not farmAlive or not farmInRound then return end
+        farmMoveHorizontal(cx,underY,cz);   if not farmIsSpawned(coin) or not farmAlive or not farmInRound then return end
+        farmMoveVertical(cy+2);             if not farmIsSpawned(coin) or not farmAlive or not farmInRound then return end
+        farmFireTouch(root,coin)
+    end
+    local tries=0
+    while farmIsSpawned(coin) and farmAlive and farmInRound and Cfg.Farm.Enabled do
+        tries+=1
+        if tries>3 then
+            -- stuck coin, can't collect — trigger sell + void reset
+            task.spawn(function() farmSellSequence(); farmFlingToVoid() end)
+            break
+        end
+        attempt()
+    end
+    if not farmIsSpawned(coin) and Cfg.Farm.Enabled and farmAlive and farmInRound then
+        farmCoins+=1
+        if farmCoins>=Cfg.Farm.BagSize then farmCoins=0; task.spawn(function() farmSellSequence(); farmFlingToVoid() end) end
+    end
+end
+
+local function farmWatchChar(char) local hum=char:WaitForChild("Humanoid"); hum.Died:Connect(function() farmFlush() end) end
+
+track(LP.CharacterAdded:Connect(function(char)
+    task.wait(2); if not Cfg.Farm.Enabled then return end
+    farmAlive=true; farmResetting=false; farmCoins=0
+    farmWatchChar(char); if Cfg.Farm.Noclip then farmStartNoclip() end
+end))
+
+if LP.Character then local hum=LP.Character:FindFirstChild("Humanoid"); if hum and hum.Health>0 then farmAlive=true; farmWatchChar(LP.Character) end end
+
+local function farmCountCoinsInContainer() local container=farmFindContainer(); if not container then return 0 end; local n=0; for _,obj in ipairs(container:GetChildren()) do if obj.Name=="Coin_Server" then n+=1 end end; return n end
+
+task.spawn(function()
+    local wasInRound=false
+    while Running do
+        task.wait(0.4)
+        local coinCount=farmCountCoinsInContainer(); local nowInRound=coinCount>0
+        if nowInRound and not wasInRound then farmCoins=0; farmInRound=true
+        elseif not nowInRound and wasInRound then farmInRound=false
+        elseif nowInRound then farmInRound=true end
+        wasInRound=nowInRound
+    end
+end)
+
+local function farmWatchChar(char) local hum=char:WaitForChild("Humanoid"); hum.Died:Connect(function() farmFlush() end) end
+
+track(LP.CharacterAdded:Connect(function(char)
+    task.wait(2); if not Cfg.Farm.Enabled then return end
+    farmAlive=true; farmResetting=false; farmCoins=0
+    farmWatchChar(char); if Cfg.Farm.Noclip then farmStartNoclip() end
+end))
+
+if LP.Character then local hum=LP.Character:FindFirstChild("Humanoid"); if hum and hum.Health>0 then farmAlive=true; farmWatchChar(LP.Character) end end
+
+local function farmCountCoinsInContainer() local container=farmFindContainer(); if not container then return 0 end; local n=0; for _,obj in ipairs(container:GetChildren()) do if obj.Name=="Coin_Server" then n+=1 end end; return n end
+
+task.spawn(function()
+    local wasInRound=false
+    while Running do
+        task.wait(0.4)
+        local coinCount=farmCountCoinsInContainer(); local nowInRound=coinCount>0
+        if nowInRound and not wasInRound then farmCoins=0; farmInRound=true
+        elseif not nowInRound and wasInRound then farmInRound=false
+        elseif nowInRound then farmInRound=true end
+        wasInRound=nowInRound
+    end
+end)
+
+local function farmWatchRoundState()
+    local function watchContainer(container) container.ChildAdded:Connect(function(obj) if obj.Name=="Coin_Server" then farmInRound=true end end); container.ChildRemoved:Connect(function() end) end
+    local function watchFolder(folder) local c=folder:FindFirstChild("CoinContainer"); if c then watchContainer(c) end; folder.ChildAdded:Connect(function(obj) if obj.Name=="CoinContainer" then watchContainer(obj) end end) end
+    for _,child in ipairs(workspace:GetChildren()) do watchFolder(child) end
+    track(workspace.ChildAdded:Connect(function(child) watchFolder(child) end))
+    track(workspace.DescendantRemoving:Connect(function(obj) if obj.Name=="CoinContainer" then farmInRound=false end end))
+end
+farmWatchRoundState()
+
+task.spawn(function()
+    while Running do
+        if not Cfg.Farm.Enabled then task.wait(0.3); continue end
+        if not farmAlive   then task.wait(0.2); continue end
+        if not farmInRound then task.wait(0.2); continue end
+        if Cfg.Farm.Noclip then farmStartNoclip() else farmStopNoclip() end
+        local coin=farmGetClosest()
+        if not coin then task.wait(0.8); continue end
+        if not Cfg.Farm.Enabled or not farmAlive or not farmInRound then continue end
+        if farmIsSpawned(coin) then farmCollect(coin) end
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════════════════════════
+-- INPUT
+-- ═══════════════════════════════════════════════════════════════════════════════
+
+local Aiming,holdSpace = false,false
+track(UIS.InputBegan:Connect(function(i,g)
+    if g then return end
+    if i.KeyCode==Enum.KeyCode.Space then holdSpace=true end
+    if i.UserInputType==Cfg.Combat.AimbotKey or i.KeyCode==Cfg.Combat.AimbotKey then Aiming=true end
+end))
+track(UIS.InputEnded:Connect(function(i)
+    if i.KeyCode==Enum.KeyCode.Space then holdSpace=false end
+    if i.UserInputType==Cfg.Combat.AimbotKey or i.KeyCode==Cfg.Combat.AimbotKey then Aiming=false; lockedTarget=nil end
+end))
+
+local vpSize = workspace.CurrentCamera.ViewportSize
+track(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function() vpSize=workspace.CurrentCamera.ViewportSize end))
+
+local fovCircle = Drawing.new("Circle")
+fovCircle.Visible=false; fovCircle.Thickness=1.5; fovCircle.Color=Color3.fromRGB(220,20,60)
+fovCircle.Transparency=0.4; fovCircle.Filled=false; fovCircle.NumSides=64
+
+-- MAIN RENDERSTEPPED
+RSConns[#RSConns+1] = RunService.RenderStepped:Connect(function(dt)
+    if not Running then return end
+    local cam=workspace.CurrentCamera; local camPos=cam.CFrame.Position; local ml=UIS:GetMouseLocation()
+    local showFov=Cfg.Combat.FOVCircle and Cfg.Combat.AimbotFOV~=0
+    fovCircle.Visible=showFov; if showFov then fovCircle.Position=ml; fovCircle.Radius=Cfg.Combat.AimbotFOV end
+    if Cfg.Combat.AimbotEnabled and Aiming and isSheriff() then
+        local ap,rp=GetTarget()
+        if ap and rp then
+            local tp=Predict(ap,rp); local sp,on=cam:WorldToViewportPoint(tp)
+            if on then
+                local dx=sp.X-ml.X; local dy=sp.Y-ml.Y
+                if Cfg.Combat.SilentAim then
+                    local prev=cam.CFrame; cam.CFrame=CFrame.new(camPos,tp)
+                    if Cfg.Combat.AutoShoot then local now=tick(); if now-lastAutoShot>=Cfg.Combat.AutoShootCooldown then pcall(mouse1click); lastAutoShot=now end end
+                    cam.CFrame=prev
+                else
+                    local sm=Cfg.Combat.AimbotSmoothing
+                    if sm==0 then if mousemoverel then mousemoverel(dx,dy) else cam.CFrame=CFrame.new(camPos,tp) end
+                    else local factor=math.clamp(dt*(60/sm),0,1); if mousemoverel then mousemoverel(dx*factor,dy*factor) else cam.CFrame=cam.CFrame:Lerp(CFrame.new(camPos,tp),factor) end end
+                    if Cfg.Combat.AutoShoot then local dist2d=math.sqrt(dx*dx+dy*dy); local now=tick(); if dist2d<14 and now-lastAutoShot>=Cfg.Combat.AutoShootCooldown then pcall(mouse1click); lastAutoShot=now end end
+                end
+            end
+        else lockedTarget=nil end
+    elseif not Aiming then lockedTarget=nil end
+
+    -- PLAYER ESP
+    for p,e in pairs(ESP_Objects) do
+        local role,c=Roles[p] or "Innocent",p.Character
+        local function hc() if c and c:FindFirstChild("RAGE_CHARMS") then c.RAGE_CHARMS:Destroy() end end
+        if not p.Parent or not Cfg.ESP.Enabled then hideESP(e); hc(); continue end
+        if not Cfg.ESP.ShowInnocents and role=="Innocent" then hideESP(e); hc(); continue end
+        if not c then hideESP(e); hc(); continue end
+        local torso,hum=c:FindFirstChild("HumanoidRootPart"),c:FindFirstChild("Humanoid")
+        if not torso or not hum or hum.Health<=0 then hideESP(e); hc(); continue end
+        local pos,on=cam:WorldToViewportPoint(torso.Position); if not on then hideESP(e); continue end
+        local topY=cam:WorldToViewportPoint(torso.Position+Vector3.new(0,2.5,0)).Y
+        local botY=cam:WorldToViewportPoint(torso.Position-Vector3.new(0,3,0)).Y
+        local h=math.abs(topY-botY); if h<1 then hideESP(e); continue end
+        local w,col,dist=h/1.5,RoleColor(role),(camPos-torso.Position).Magnitude
+        if Cfg.ESP.Boxes then e.Box.Size=Vector2.new(w,h); e.Box.Position=Vector2.new(pos.X-w/2,topY); e.Box.Color=col; e.Box.Visible=true; e.BoxO.Size=Vector2.new(w+2,h+2); e.BoxO.Position=Vector2.new(pos.X-w/2-1,topY-1); e.BoxO.Visible=true else e.Box.Visible=false; e.BoxO.Visible=false end
+        if Cfg.ESP.Names then e.Name.Text=p.Name.." ["..role.."]"; e.Name.Position=Vector2.new(pos.X,topY-18); e.Name.Color=col; e.Name.Visible=true else e.Name.Visible=false end
+        if Cfg.ESP.Distance then e.Dist.Text="["..math.floor(dist).."m]"; e.Dist.Position=Vector2.new(pos.X,botY+2); e.Dist.Visible=true else e.Dist.Visible=false end
+        if Cfg.ESP.Tracers then e.Tracer.From=Vector2.new(vpSize.X/2,vpSize.Y); e.Tracer.To=Vector2.new(pos.X,botY); e.Tracer.Color=col; e.Tracer.Visible=true else e.Tracer.Visible=false end
+        if Cfg.ESP.Charms then local hl=c:FindFirstChild("RAGE_CHARMS") or ni("Highlight",c,{Name="RAGE_CHARMS",FillTransparency=0.5,OutlineTransparency=0.1}); hl.FillColor=col; hl.OutlineColor=Color3.new(1,1,1) else hc() end
+    end
+
+    local scx,scy=vpSize.X/2,vpSize.Y
+    if Cfg.ESP.DroppedGuns then
+        for h,e in pairs(GunESP) do
+            if not h or not h.Parent then e.Label.Visible=false; e.Tracer.Visible=false; continue end
+            local pos,on=cam:WorldToViewportPoint(h.Position)
+            if on then e.Label.Text="GUN ["..math.floor((camPos-h.Position).Magnitude).."m]"; e.Label.Position=Vector2.new(pos.X,pos.Y-18); e.Label.Visible=true; e.Tracer.From=Vector2.new(scx,scy); e.Tracer.To=Vector2.new(pos.X,pos.Y); e.Tracer.Visible=true
+            else e.Label.Visible=false; e.Tracer.Visible=false end
+        end
+    else for _,e in pairs(GunESP) do e.Label.Visible=false; e.Tracer.Visible=false end end
+
+    if Cfg.ESP.TrapESP then
+        for p,e in pairs(TrapDraw) do
+            if not p or not p.Parent then e.Label.Visible=false; e.Tracer.Visible=false; continue end
+            local pos,on=cam:WorldToViewportPoint(p.Position)
+            if on then e.Label.Text="TRAP ["..math.floor((camPos-p.Position).Magnitude).."m]"; e.Label.Position=Vector2.new(pos.X,pos.Y-18); e.Label.Visible=true; e.Tracer.From=Vector2.new(scx,scy); e.Tracer.To=Vector2.new(pos.X,pos.Y); e.Tracer.Visible=true
+            else e.Label.Visible=false; e.Tracer.Visible=false end
+        end
+    else for _,e in pairs(TrapDraw) do e.Label.Visible=false; e.Tracer.Visible=false end end
+end)
+
+-- STEPPED
+RSConns[#RSConns+1] = RunService.Stepped:Connect(function()
+    if not Running then return end
+    local c=LP.Character; if not c then return end
+    local hum=c:FindFirstChildOfClass("Humanoid"); local root=c:FindFirstChild("HumanoidRootPart")
+    if Cfg.Player.SpeedHack and hum and not isFrozen then hum.WalkSpeed=Cfg.Player.WalkSpeed end
+    if Cfg.Player.Noclip then for _,p in pairs(c:GetDescendants()) do if p:IsA("BasePart") then pcall(function() p.CanCollide=false end) end end end
+    if Cfg.Player.FlyEnabled and holdSpace and root then local v=root.AssemblyLinearVelocity; root.AssemblyLinearVelocity=Vector3.new(v.X,Cfg.Player.JumpPower,v.Z) end
+    if Cfg.Combat.KillAura and root then
+        local inRange=false
+        for _,p in pairs(Players:GetPlayers()) do if p~=LP and p.Character and p.Character:FindFirstChild("HumanoidRootPart") then if (root.Position-p.Character.HumanoidRootPart.Position).Magnitude<=Cfg.Combat.KillAuraRange then inRange=true; break end end end
+        if inRange then
+            local knife=c:FindFirstChild("Knife") or c:FindFirstChild("Combat"); local swapped=false
+            if not knife then
+                local bp_knife=LP.Backpack:FindFirstChild("Knife") or LP.Backpack:FindFirstChild("Combat")
+                if bp_knife then
+                    local prevTool=nil; for _,v in ipairs(c:GetChildren()) do if v:IsA("Tool") then prevTool=v; break end end
+                    pcall(function() hum:EquipTool(bp_knife) end)
+                    knife=c:FindFirstChild("Knife") or c:FindFirstChild("Combat"); swapped=true
+                    if knife then for _,p in pairs(Players:GetPlayers()) do if p~=LP and p.Character and p.Character:FindFirstChild("HumanoidRootPart") then if (root.Position-p.Character.HumanoidRootPart.Position).Magnitude<=Cfg.Combat.KillAuraRange then pcall(function() firetouchinterest(p.Character.HumanoidRootPart,knife.Handle,0); firetouchinterest(p.Character.HumanoidRootPart,knife.Handle,1) end) end end end end
+                    if prevTool then pcall(function() hum:EquipTool(prevTool) end) else pcall(function() hum:UnequipTools() end) end
+                end
+            end
+            if knife and not swapped then for _,p in pairs(Players:GetPlayers()) do if p~=LP and p.Character and p.Character:FindFirstChild("HumanoidRootPart") then if (root.Position-p.Character.HumanoidRootPart.Position).Magnitude<=Cfg.Combat.KillAuraRange then pcall(function() firetouchinterest(p.Character.HumanoidRootPart,knife.Handle,0); firetouchinterest(p.Character.HumanoidRootPart,knife.Handle,1) end) end end end end
+        end
+    end
+    if Cfg.Combat.TrapAssist and root then
+        for trap in pairs(Traps) do
+            if not trap or not trap.Parent then Traps[trap]=nil; continue end
+            for _,p in pairs(Players:GetPlayers()) do
+                if p~=LP and (Roles[p] or "Innocent")~="Murderer" and p.Character then
+                    local pr=p.Character:FindFirstChild("HumanoidRootPart")
+                    if pr and (trap.Position-pr.Position).Magnitude<=Cfg.Combat.TrapAssistRange then pcall(function() firetouchinterest(pr,trap,0); firetouchinterest(pr,trap,1) end) end
+                end
+            end
+        end
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════════════════════════
+-- GUI
+-- ═══════════════════════════════════════════════════════════════════════════════
+
+local Main=ni("Frame",GUI,{Name="MM",Size=UDim2.fromOffset(760,500),Position=UDim2.new(0.5,-380,0.5,-250),BackgroundColor3=Color3.fromRGB(5,5,5),BackgroundTransparency=0.08,BorderSizePixel=0,Visible=false,Active=true}); corner(Main,16); stroke(Main,Color3.fromRGB(80,15,20),0)
+do local d,ds,sp
+    track(Main.InputBegan:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then d=true; ds=i.Position; sp=Main.Position end end))
+    track(Main.InputEnded:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then d=false end end))
+    track(UIS.InputChanged:Connect(function(i) if d and i.UserInputType==Enum.UserInputType.MouseMovement then local dt=i.Position-ds; Main.Position=UDim2.new(sp.X.Scale,sp.X.Offset+dt.X,sp.Y.Scale,sp.Y.Offset+dt.Y) end end))
+end
+track(UIS.InputBegan:Connect(function(i,g) if not g and (i.KeyCode==Enum.KeyCode.Insert or i.KeyCode==Enum.KeyCode.K) then Main.Visible=not Main.Visible end end))
+
+local Sidebar=ni("Frame",Main,{Size=UDim2.new(0,220,1,0),BackgroundColor3=Color3.new(0,0,0),BackgroundTransparency=0.4,BorderSizePixel=0}); corner(Sidebar,16)
+local LogoBox=ni("Frame",Sidebar,{Size=UDim2.new(1,0,0,56),BackgroundTransparency=1})
+ni("TextLabel",LogoBox,{Size=UDim2.new(1,-24,0,28),Position=UDim2.fromOffset(16,14),BackgroundTransparency=1,Text="RAGE HUB",Font=Enum.Font.GothamBlack,TextSize=20,TextColor3=Color3.fromRGB(248,113,113),TextXAlignment=Enum.TextXAlignment.Left})
+ni("Frame",LogoBox,{Size=UDim2.new(1,0,0,1),Position=UDim2.new(0,0,1,0),BackgroundColor3=Color3.fromRGB(255,255,255),BackgroundTransparency=0.94,BorderSizePixel=0})
+local TabHold=ni("Frame",Sidebar,{Size=UDim2.new(1,0,1,-120),Position=UDim2.fromOffset(0,57),BackgroundTransparency=1})
+ni("UIListLayout",TabHold,{HorizontalAlignment=Enum.HorizontalAlignment.Center,Padding=UDim.new(0,4)}); ni("UIPadding",TabHold,{PaddingTop=UDim.new(0,12)})
+local PBox=ni("Frame",Sidebar,{Size=UDim2.new(1,0,0,56),Position=UDim2.new(0,0,1,-56),BackgroundColor3=Color3.fromRGB(8,5,6),BorderSizePixel=0}); corner(PBox,16)
+ni("TextLabel",PBox,{Size=UDim2.new(1,-24,0,20),Position=UDim2.fromOffset(16,10),BackgroundTransparency=1,Text=LP.Name,Font=Enum.Font.GothamBold,TextSize=14,TextColor3=Color3.new(1,1,1),TextXAlignment=Enum.TextXAlignment.Left})
+ni("TextLabel",PBox,{Size=UDim2.new(1,-24,0,16),Position=UDim2.fromOffset(16,32),BackgroundTransparency=1,Text="Premium Access",Font=Enum.Font.GothamMedium,TextSize=10,TextColor3=Color3.fromRGB(74,222,128),TextXAlignment=Enum.TextXAlignment.Left})
+
+local CB=ni("Frame",Main,{Size=UDim2.new(1,-220,1,0),Position=UDim2.fromOffset(220,0),BackgroundTransparency=1})
+local TB=ni("Frame",CB,{Size=UDim2.new(1,0,0,56),BackgroundColor3=Color3.new(0,0,0),BackgroundTransparency=0.6,BorderSizePixel=0})
+ni("Frame",TB,{Size=UDim2.new(1,0,0,1),Position=UDim2.new(0,0,1,-1),BackgroundColor3=Color3.fromRGB(255,255,255),BackgroundTransparency=0.95,BorderSizePixel=0})
+local TopTitle=ni("TextLabel",TB,{Size=UDim2.new(1,-32,1,0),Position=UDim2.fromOffset(24,0),BackgroundTransparency=1,Text="Combat",Font=Enum.Font.GothamBold,TextSize=18,TextColor3=Color3.new(1,1,1),TextXAlignment=Enum.TextXAlignment.Left})
+local PageHost=ni("Frame",CB,{Size=UDim2.new(1,-48,1,-76),Position=UDim2.fromOffset(24,64),BackgroundTransparency=1})
+
+local activeBtn,activePage=nil,nil
+local function selTab(btn,page,name)
+    if activeBtn then tw(activeBtn,0.18,{BackgroundTransparency=1}); tw(activeBtn:FindFirstChild("T"),0.18,{TextColor3=Color3.fromRGB(156,163,175)}) end
+    if activePage then activePage.Visible=false end
+    tw(btn,0.18,{BackgroundTransparency=0.82}); tw(btn:FindFirstChild("T"),0.18,{TextColor3=Color3.fromRGB(248,113,113)})
+    page.Visible=true; page.Position=UDim2.new(0,0,0,10); tw(page,0.3,{Position=UDim2.new(0,0,0,0)}); TopTitle.Text=name; activeBtn=btn; activePage=page
+end
+local function mkTab(name)
+    local btn=ni("TextButton",TabHold,{Size=UDim2.new(1,-24,0,42),BackgroundColor3=Color3.fromRGB(220,38,38),BackgroundTransparency=1,Text="",BorderSizePixel=0}); corner(btn,10)
+    local lbl=ni("TextLabel",btn,{Name="T",Size=UDim2.new(1,-16,1,0),Position=UDim2.fromOffset(14,0),BackgroundTransparency=1,Text=name,Font=Enum.Font.GothamMedium,TextSize=14,TextColor3=Color3.fromRGB(156,163,175),TextXAlignment=Enum.TextXAlignment.Left})
+    local page=ni("ScrollingFrame",PageHost,{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,BorderSizePixel=0,ScrollBarThickness=4,ScrollBarImageColor3=Color3.fromRGB(220,38,38),ScrollBarImageTransparency=0.3,Visible=false,ScrollingEnabled=true,Selectable=true,Active=true})
+    local lay=ni("UIListLayout",page,{Padding=UDim.new(0,8)}); ni("UIPadding",page,{PaddingTop=UDim.new(0,8),PaddingBottom=UDim.new(0,8)})
+    lay:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function() page.CanvasSize=UDim2.new(0,0,0,lay.AbsoluteContentSize.Y+20) end)
+    btn.MouseButton1Click:Connect(function() selTab(btn,page,name) end)
+    btn.MouseEnter:Connect(function() if btn~=activeBtn then tw(lbl,0.1,{TextColor3=Color3.fromRGB(229,231,235)}); tw(btn,0.1,{BackgroundTransparency=0.95}) end end)
+    btn.MouseLeave:Connect(function() if btn~=activeBtn then tw(lbl,0.1,{TextColor3=Color3.fromRGB(156,163,175)}); tw(btn,0.1,{BackgroundTransparency=1}) end end)
+    return page,btn
+end
+
+local oc=0; local function nO() oc=oc+1; return oc end
+local function addHeader(p,t) ni("TextLabel",p,{Size=UDim2.new(1,0,0,20),BackgroundTransparency=1,LayoutOrder=nO(),Text=t,Font=Enum.Font.GothamBold,TextSize=10,TextColor3=Color3.fromRGB(120,100,105),TextXAlignment=Enum.TextXAlignment.Left}) end
+local function addButton(p,t,cb)
+    local r=ni("Frame",p,{BackgroundColor3=Color3.fromRGB(30,20,25),BorderSizePixel=0,Size=UDim2.new(1,0,0,38),LayoutOrder=nO()}); corner(r)
+    local b=ni("TextButton",r,{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Text="",BorderSizePixel=0})
+    ni("TextLabel",r,{Size=UDim2.new(1,-24,1,0),Position=UDim2.fromOffset(14,0),BackgroundTransparency=1,Text=t,TextColor3=Color3.fromRGB(229,231,235),Font=Enum.Font.GothamMedium,TextSize=13,TextXAlignment=Enum.TextXAlignment.Left})
+    b.MouseButton1Click:Connect(cb); b.MouseEnter:Connect(function() tw(r,0.1,{BackgroundColor3=Color3.fromRGB(50,30,35)}) end); b.MouseLeave:Connect(function() tw(r,0.1,{BackgroundColor3=Color3.fromRGB(30,20,25)}) end)
+end
+local function addToggle(p,t,tbl,key)
+    local r=ni("Frame",p,{BackgroundColor3=Color3.fromRGB(255,255,255),BackgroundTransparency=0.94,BorderSizePixel=0,Size=UDim2.new(1,0,0,46),LayoutOrder=nO()}); corner(r,10)
+    ni("TextLabel",r,{Size=UDim2.new(1,-72,1,0),Position=UDim2.fromOffset(14,0),BackgroundTransparency=1,Text=t,TextColor3=Color3.fromRGB(229,231,235),Font=Enum.Font.GothamMedium,TextSize=13,TextXAlignment=Enum.TextXAlignment.Left,TextWrapped=true})
+    local bg=ni("TextButton",r,{Size=UDim2.fromOffset(40,22),Position=UDim2.new(1,-52,0.5,-11),BackgroundColor3=Color3.fromRGB(75,85,99),Text="",BorderSizePixel=0}); corner(bg,99)
+    local kn=ni("Frame",bg,{Size=UDim2.fromOffset(17,17),Position=UDim2.fromOffset(2,2),BackgroundColor3=Color3.fromRGB(255,255,255),BorderSizePixel=0}); corner(kn,99)
+    local function upd() local s=tbl[key]; tw(bg,0.18,{BackgroundColor3=s and Color3.fromRGB(220,38,38) or Color3.fromRGB(75,85,99)}); tw(kn,0.18,{Position=s and UDim2.fromOffset(21,2) or UDim2.fromOffset(2,2)}) end; upd()
+    bg.MouseButton1Click:Connect(function() tbl[key]=not tbl[key]; upd() end)
+    r.MouseEnter:Connect(function() tw(r,0.1,{BackgroundTransparency=0.89}) end); r.MouseLeave:Connect(function() tw(r,0.1,{BackgroundTransparency=0.94}) end)
+end
+local function addSlider(p,t,tbl,key,mn,mx)
+    local r=ni("Frame",p,{BackgroundColor3=Color3.fromRGB(255,255,255),BackgroundTransparency=0.94,BorderSizePixel=0,Size=UDim2.new(1,0,0,66),LayoutOrder=nO()}); corner(r,10)
+    ni("TextLabel",r,{Size=UDim2.new(0.6,0,0,26),Position=UDim2.fromOffset(14,8),BackgroundTransparency=1,Text=t,TextColor3=Color3.fromRGB(229,231,235),Font=Enum.Font.GothamMedium,TextSize=13,TextXAlignment=Enum.TextXAlignment.Left})
+    local vl=ni("TextLabel",r,{Size=UDim2.new(0.35,0,0,26),Position=UDim2.new(0.65,-12,0,8),BackgroundTransparency=1,Text=tostring(tbl[key]),TextColor3=Color3.fromRGB(248,113,113),Font=Enum.Font.GothamBold,TextSize=13,TextXAlignment=Enum.TextXAlignment.Right})
+    local sb=ni("Frame",r,{Size=UDim2.new(1,-24,0,6),Position=UDim2.fromOffset(12,46),BackgroundColor3=Color3.fromRGB(45,55,70),BorderSizePixel=0}); corner(sb,99)
+    local fl=ni("Frame",sb,{Size=UDim2.fromScale(math.clamp((tbl[key]-mn)/(mx-mn),0,1),1),BackgroundColor3=Color3.fromRGB(239,68,68),BorderSizePixel=0}); corner(fl,99)
+    local hit=ni("TextButton",r,{Size=UDim2.new(1,0,0,22),Position=UDim2.fromOffset(0,44),BackgroundTransparency=1,Text="",ZIndex=10})
+    local ds=false
+    local function applyMouse() local mx2=UIS:GetMouseLocation().X; local pct=math.clamp((mx2-sb.AbsolutePosition.X)/sb.AbsoluteSize.X,0,1); fl.Size=UDim2.fromScale(pct,1); local v=math.floor(mn+(mx-mn)*pct); vl.Text=tostring(v); tbl[key]=v end
+    hit.MouseButton1Down:Connect(function() ds=true; applyMouse() end)
+    RSConns[#RSConns+1]=RunService.Heartbeat:Connect(function() if ds then applyMouse() end end)
+    track(UIS.InputEnded:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then ds=false end end))
+    r.MouseEnter:Connect(function() tw(r,0.1,{BackgroundTransparency=0.89}) end); r.MouseLeave:Connect(function() tw(r,0.1,{BackgroundTransparency=0.94}) end)
+end
+local function addCycle(p,t,opts,tbl,key)
+    local r=ni("Frame",p,{BackgroundColor3=Color3.fromRGB(255,255,255),BackgroundTransparency=0.94,BorderSizePixel=0,Size=UDim2.new(1,0,0,46),LayoutOrder=nO()}); corner(r,10)
+    ni("TextLabel",r,{Size=UDim2.new(0.5,0,1,0),Position=UDim2.fromOffset(14,0),BackgroundTransparency=1,Text=t,TextColor3=Color3.fromRGB(229,231,235),Font=Enum.Font.GothamMedium,TextSize=13,TextXAlignment=Enum.TextXAlignment.Left})
+    local vl=ni("TextLabel",r,{Size=UDim2.new(0.45,0,1,0),Position=UDim2.new(0.52,0,0,0),BackgroundTransparency=1,Text=tostring(tbl[key]),TextColor3=Color3.fromRGB(248,113,113),Font=Enum.Font.GothamBold,TextSize=13,TextXAlignment=Enum.TextXAlignment.Right})
+    local idx=1; for i,v in ipairs(opts) do if v==tbl[key] then idx=i end end
+    local cb=ni("TextButton",r,{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Text=""}); cb.MouseButton1Click:Connect(function() idx=(idx%#opts)+1; tbl[key]=opts[idx]; vl.Text=opts[idx] end)
+    r.MouseEnter:Connect(function() tw(r,0.1,{BackgroundTransparency=0.89}) end); r.MouseLeave:Connect(function() tw(r,0.1,{BackgroundTransparency=0.94}) end)
+end
+local function addColorPicker(p)
+    local r=ni("Frame",p,{BackgroundColor3=Color3.fromRGB(255,255,255),BackgroundTransparency=0.94,BorderSizePixel=0,Size=UDim2.new(1,0,0,46),LayoutOrder=nO()}); corner(r,10)
+    ni("TextLabel",r,{Size=UDim2.new(0.45,0,1,0),Position=UDim2.fromOffset(14,0),BackgroundTransparency=1,Text="ESP Color",TextColor3=Color3.fromRGB(229,231,235),Font=Enum.Font.GothamMedium,TextSize=13,TextXAlignment=Enum.TextXAlignment.Left})
+    local ci=1; for i,c in ipairs(colorOrder) do if c==Cfg.Visual.ColorName then ci=i end end
+    local sw=ni("Frame",r,{Size=UDim2.fromOffset(18,18),Position=UDim2.new(1,-90,0.5,-9),BackgroundColor3=colorMap[colorOrder[ci]],BorderSizePixel=0}); corner(sw,99)
+    local cl=ni("TextLabel",r,{Size=UDim2.fromOffset(68,46),Position=UDim2.new(1,-70,0,0),BackgroundTransparency=1,Text=colorOrder[ci],Font=Enum.Font.GothamMedium,TextSize=11,TextColor3=Color3.fromRGB(248,113,113),TextXAlignment=Enum.TextXAlignment.Center})
+    local cb=ni("TextButton",r,{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Text=""}); cb.MouseButton1Click:Connect(function() ci=(ci%#colorOrder)+1; Cfg.Visual.ColorName=colorOrder[ci]; tw(sw,0.2,{BackgroundColor3=colorMap[colorOrder[ci]]}); cl.Text=colorOrder[ci] end)
+    r.MouseEnter:Connect(function() tw(r,0.1,{BackgroundTransparency=0.89}) end); r.MouseLeave:Connect(function() tw(r,0.1,{BackgroundTransparency=0.94}) end)
+end
+
+local farmStatLabel = nil
+task.spawn(function()
+    while Running do
+        task.wait(0.5)
+        if farmStatLabel then
+            local status=Cfg.Farm.Enabled and (farmInRound and "FARMING" or "WAITING FOR ROUND") or "IDLE"
+            farmStatLabel.Text="Status: "..status.."   |   Bag: "..farmCoins.."/"..Cfg.Farm.BagSize
+        end
+    end
+end)
+
+-- TAB CREATION
+local pAim,bAim   = mkTab("Combat")
+local pVis,bVis   = mkTab("Visuals")
+local pMove,bMove = mkTab("Player")
+local pMisc,bMisc = mkTab("Misc")
+local pFarm,bFarm = mkTab("Farm")
+
+-- ─── COMBAT TAB ──────────────────────────────────────────────────────────────
+addHeader(pAim,"AIMBOT")
+addToggle(pAim,"Sheriff Aimbot (hold RMB)",Cfg.Combat,"AimbotEnabled")
+addCycle(pAim,"Aim Part",{"Head","HumanoidRootPart"},Cfg.Combat,"AimbotAimPart")
+addSlider(pAim,"Smoothing (0=instant)",Cfg.Combat,"AimbotSmoothing",0,10)
+addSlider(pAim,"FOV (0=infinite)",Cfg.Combat,"AimbotFOV",0,500)
+addToggle(pAim,"FOV Circle",Cfg.Combat,"FOVCircle")
+addToggle(pAim,"Target Lock",Cfg.Combat,"TargetLock")
+addToggle(pAim,"Silent Aim",Cfg.Combat,"SilentAim")
+addToggle(pAim,"Auto Shoot",Cfg.Combat,"AutoShoot")
+addHeader(pAim,"PREDICTION")
+addToggle(pAim,"Lead Prediction",Cfg.Combat,"PredictionEnabled")
+addSlider(pAim,"Walk Offset (studs)",Cfg.Combat,"MovementOffset",0,20)
+addSlider(pAim,"Jump Offset (studs)",Cfg.Combat,"JumpOffset",0,20)
+addHeader(pAim,"MURDERER")
+addToggle(pAim,"Kill Aura",Cfg.Combat,"KillAura")
+addSlider(pAim,"Kill Aura Range",Cfg.Combat,"KillAuraRange",5,50)
+addHeader(pAim,"TRAPS")
+addToggle(pAim,"Trap Assist",Cfg.Combat,"TrapAssist")
+addSlider(pAim,"Trap Trigger Radius",Cfg.Combat,"TrapAssistRange",1,10)
+addSlider(pAim,"Freeze Duration (sec)",Cfg.Combat,"TrapFreezeDuration",1,10)
+
+-- ─── VISUALS TAB ─────────────────────────────────────────────────────────────
+addHeader(pVis,"ESP")
+addToggle(pVis,"Enable Role ESP",Cfg.ESP,"Enabled")
+addToggle(pVis,"Boxes",Cfg.ESP,"Boxes")
+addToggle(pVis,"Names",Cfg.ESP,"Names")
+addToggle(pVis,"Distance",Cfg.ESP,"Distance")
+addToggle(pVis,"Tracers",Cfg.ESP,"Tracers")
+addToggle(pVis,"Charms",Cfg.ESP,"Charms")
+addToggle(pVis,"Show Innocents",Cfg.ESP,"ShowInnocents")
+addToggle(pVis,"Dropped Gun ESP",Cfg.ESP,"DroppedGuns")
+addToggle(pVis,"Trap ESP",Cfg.ESP,"TrapESP")
+addHeader(pVis,"COLORS"); addColorPicker(pVis)
+
+-- ─── PLAYER TAB ──────────────────────────────────────────────────────────────
+addHeader(pMove,"MOVEMENT")
+addToggle(pMove,"WalkSpeed Hack",Cfg.Player,"SpeedHack")
+addSlider(pMove,"WalkSpeed",Cfg.Player,"WalkSpeed",16,100)
+addToggle(pMove,"Hold Space to Fly",Cfg.Player,"FlyEnabled")
+addSlider(pMove,"Fly / Jump Power",Cfg.Player,"JumpPower",50,300)
+addToggle(pMove,"No Clip",Cfg.Player,"Noclip")
+
+-- ─── MISC TAB ────────────────────────────────────────────────────────────────
+addHeader(pMisc,"PERFORMANCE")
+addToggle(pMisc,"Show FPS",Cfg.Misc,"ShowFPS")
+addToggle(pMisc,"Anti-AFK",Cfg.Misc,"AntiAFK")
+addToggle(pMisc,"Gun Drop Alert",Cfg.Misc,"GunDropAlert")
+addButton(pMisc,"FPS Boost",function() pcall(function() local l=game:GetService("Lighting"); l.GlobalShadows=false; l.FogEnd=9e9; l.ShadowSoftness=0; if sethiddenproperty then sethiddenproperty(l,"Technology",2) end; for _,v in pairs(game:GetDescendants()) do if v:IsA("BasePart") or v:IsA("MeshPart") then v.Material="Plastic"; v.Reflectance=0 elseif v:IsA("Decal") or v:IsA("Texture") then v:Destroy() elseif v:IsA("ParticleEmitter") or v:IsA("Trail") then v.Lifetime=NumberRange.new(0) elseif v:IsA("Fire") or v:IsA("SpotLight") or v:IsA("Smoke") then v.Enabled=false end end end); Notify("FPS Boost applied") end)
+addHeader(pMisc,"SERVERS")
+addButton(pMisc,"Server Hop",function() pcall(function() local pid,jid=game.PlaceId,game.JobId; local d=game:GetService("HttpService"):JSONDecode(game:HttpGet("https://games.roblox.com/v1/games/"..pid.."/servers/Public?sortOrder=Asc&limit=100")); if d and d.data then for _,s in pairs(d.data) do if s.playing<s.maxPlayers and s.id~=jid then game:GetService("TeleportService"):TeleportToPlaceInstance(pid,s.id,LP); break end end end end) end)
+addHeader(pMisc,"PANIC")
+do
+    local armed,timer=false,nil
+    local pb=ni("TextButton",pMisc,{Size=UDim2.new(1,0,0,46),BackgroundColor3=Color3.fromRGB(60,15,15),BorderSizePixel=0,Text="",LayoutOrder=nO()}); corner(pb,10)
+    local ps=stroke(pb,Color3.fromRGB(180,20,20),0.5); ps.Thickness=1.5
+    local pl=ni("TextLabel",pb,{Size=UDim2.new(1,-24,1,0),Position=UDim2.fromOffset(14,0),BackgroundTransparency=1,Text="PANIC — kill Roblox",Font=Enum.Font.GothamBold,TextSize=14,TextColor3=Color3.fromRGB(248,80,80),TextXAlignment=Enum.TextXAlignment.Left})
+    local function reset() armed=false; pl.Text="PANIC — kill Roblox"; pl.TextColor3=Color3.fromRGB(248,80,80); tw(pb,0.2,{BackgroundColor3=Color3.fromRGB(60,15,15)}); tw(ps,0.2,{Transparency=0.5}) end
+    local function kill() pcall(function() if process and process.exit then process.exit() end end); pcall(function() if setthreadidentity then setthreadidentity(8) end; local g=(cloneref and cloneref(game)) or game; g:Destroy() end); pcall(function() if setthreadidentity then setthreadidentity(8) end; game:GetService("CoreGui"):Destroy() end); pcall(function() local t=setmetatable({},{__index=function(s) return s[s] end}); local _=t[t] end) end
+    pb.MouseButton1Click:Connect(function() if not armed then armed=true; pl.Text="CONFIRM — click again"; pl.TextColor3=Color3.fromRGB(255,255,255); tw(pb,0.15,{BackgroundColor3=Color3.fromRGB(180,20,20)}); tw(ps,0.15,{Transparency=0}); if timer then timer:Disconnect() end; timer=task.delay(3,function() if armed then reset() end end) else kill() end end)
+    pb.MouseEnter:Connect(function() if not armed then tw(pb,0.1,{BackgroundColor3=Color3.fromRGB(90,20,20)}) end end)
+    pb.MouseLeave:Connect(function() if not armed then tw(pb,0.1,{BackgroundColor3=Color3.fromRGB(60,15,15)}) end end)
+    track(UIS.InputBegan:Connect(function(i,g) if not g and i.KeyCode==Enum.KeyCode.F6 then kill() end end))
+end
+addHeader(pMisc,"UNLOAD"); addButton(pMisc,"Unload (END / F7)",function() Unload() end)
+
+-- ─── FARM TAB ────────────────────────────────────────────────────────────────
+do
+    addHeader(pFarm,"COIN FARM")
+    addToggle(pFarm,"Enable Farm",Cfg.Farm,"Enabled")
+    local statRow=ni("Frame",pFarm,{BackgroundColor3=Color3.fromRGB(15,10,20),BorderSizePixel=0,Size=UDim2.new(1,0,0,38),LayoutOrder=nO()}); corner(statRow,10)
+    farmStatLabel=ni("TextLabel",statRow,{Size=UDim2.new(1,-24,1,0),Position=UDim2.fromOffset(14,0),BackgroundTransparency=1,Text="Status: IDLE   |   Bag: 0/"..Cfg.Farm.BagSize,Font=Enum.Font.GothamMedium,TextSize=12,TextColor3=Color3.fromRGB(180,160,220),TextXAlignment=Enum.TextXAlignment.Left})
+    addHeader(pFarm,"MOVEMENT")
+    addSlider(pFarm,"Dip Depth (studs)",Cfg.Farm,"DipDepth",1,30)
+    addSlider(pFarm,"Step Size (studs/tick)",Cfg.Farm,"Step",1,20)
+    addHeader(pFarm,"VERTICAL MOVEMENT")
+    addSlider(pFarm,"Vert Step (studs/tick)",Cfg.Farm,"VertStep",1,20)
+    addSlider(pFarm,"Vert Delay (ms/step)",Cfg.Farm,"VertDelayMs",1,200)
+    addHeader(pFarm,"COLLECTION")
+    addSlider(pFarm,"Coin Scan Range (studs)",Cfg.Farm,"CoinRange",100,2000)
+    addSlider(pFarm,"Bag Size (coins)",Cfg.Farm,"BagSize",5,200)
+    addHeader(pFarm,"OPTIONS")
+    addToggle(pFarm,"Farm Noclip",Cfg.Farm,"Noclip")
+    addHeader(pFarm,"ACTIONS")
+    addButton(pFarm,"Force Sell Now",function() farmSellSequence(); Notify("Forced sell sequence fired.") end)
+    addButton(pFarm,"Flush / Reset State",function() farmFlush(); Notify("Farm state flushed.") end)
+    addButton(pFarm,"Fling to Void",function() farmFlingToVoid(); Notify("Flung to void.") end)
+end
+
+-- ─── INIT ────────────────────────────────────────────────────────────────────
+selTab(bAim,pAim,"Combat")
+
+-- ═══════════════════════════════════════════════════════════════════════════════
+-- UNLOAD
+-- ═══════════════════════════════════════════════════════════════════════════════
+
+function Unload()
+    if not Running then return end
+    Running=false; Cfg.Farm.Enabled=false; farmFlush()
+    pcall(function() fovCircle.Visible=false; fovCircle:Remove() end)
+    for _,c in ipairs(RSConns) do pcall(function() c:Disconnect() end) end
+    for _,c in ipairs(Connections) do pcall(function() c:Disconnect() end) end
+    for _,c in pairs(TrapConns) do pcall(function() c:Disconnect() end) end
+    for _,e in pairs(ESP_Objects) do for _,d in pairs(e) do pcall(function() d.Visible=false; d:Remove() end) end end
+    for _,e in pairs(GunESP) do pcall(function() e.Label.Visible=false; e.Label:Remove() end); pcall(function() e.Tracer.Visible=false; e.Tracer:Remove() end) end
+    for _,e in pairs(TrapDraw) do pcall(function() e.Label.Visible=false; e.Label:Remove() end); pcall(function() e.Tracer.Visible=false; e.Tracer:Remove() end) end
+    for _,p in pairs(Players:GetPlayers()) do pcall(function() if p.Character then local hl=p.Character:FindFirstChild("RAGE_CHARMS"); if hl then hl:Destroy() end end end) end
+    pcall(function() local c=LP.Character; if c then local h=c:FindFirstChildOfClass("Humanoid"); local r=c:FindFirstChild("HumanoidRootPart"); if h then h.WalkSpeed=16; h.JumpPower=50 end; if r then r.Anchored=false end; for _,p in pairs(c:GetDescendants()) do if p:IsA("BasePart") then pcall(function() p.CanCollide=true end) end end end end)
+    pcall(function() GUI:Destroy() end); pcall(function() if fpsGui then fpsGui:Destroy() end end)
+    Notify("Rage Hub unloaded.")
+end
+
+track(UIS.InputBegan:Connect(function(i,g) if not g and (i.KeyCode==Enum.KeyCode.End or i.KeyCode==Enum.KeyCode.F7) then Unload() end end))
